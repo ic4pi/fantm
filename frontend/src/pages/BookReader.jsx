@@ -33,6 +33,7 @@ export default function BookReader() {
   });
 
   const active = chapters?.[activeIdx];
+  const references = book?.bible?.references || [];
 
   useEffect(() => {
     if (active) setDraft(active.content);
@@ -199,6 +200,26 @@ export default function BookReader() {
           <div className="reader-dropcap font-serif text-lg leading-relaxed whitespace-pre-wrap text-foreground/90" data-testid="reader-chapter-content">
             {active?.content}
           </div>
+        )}
+        {references.length > 0 && (
+          <section className="mt-12 border-t border-border pt-6 font-mono text-xs space-y-2" data-testid="reader-references">
+            {[["// REFERENCES", references.filter((x) => x.n)], ["// FURTHER READING", references.filter((x) => !x.n)]].map(
+              ([heading, group]) => group.length > 0 && (
+                <div key={heading} className="space-y-2">
+                  <p className="text-accent tracking-widest">{heading}</p>
+                  {group.map((x, i) => (
+                    <p key={i} className="text-muted-foreground break-words">
+                      {x.n ? `[${x.n}] ` : ""}
+                      {[x.authors, x.title, x.year].filter(Boolean).join(". ")}
+                      {x.url?.startsWith("http") && (
+                        <> <a href={x.url} target="_blank" rel="noreferrer" className="text-primary underline">{x.url}</a></>
+                      )}
+                    </p>
+                  ))}
+                </div>
+              )
+            )}
+          </section>
         )}
       </main>
 

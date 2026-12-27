@@ -1,8 +1,8 @@
 import { Link } from "react-router-dom";
-import { BookOpen, Feather, Skull, Trash2, Lock } from "lucide-react";
+import { BookOpen, Feather, Library, Skull, Trash2, Lock } from "lucide-react";
 import api from "@/lib/api";
 
-const TYPE_ICON = { novel: BookOpen, memoir: Feather, biography: Skull };
+const TYPE_ICON = { novel: BookOpen, memoir: Feather, biography: Skull, nonfiction: Library };
 
 const STATUS_LABEL = {
   pending: "queued",

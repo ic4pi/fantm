@@ -1,6 +1,7 @@
 import io
 import logging
 import requests
+from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import A5
 from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak, Image
@@ -61,6 +62,17 @@ def build_book_pdf(book: dict, chapters: list) -> bytes:
             if para:
                 elements.append(Paragraph(para.replace("\n", "<br/>"), body_style))
         elements.append(PageBreak())
+
+    refs = (book.get("bible") or {}).get("references") or []
+    for heading, group in (("References", [r for r in refs if r.get("n")]),
+                           ("Further reading", [r for r in refs if not r.get("n")])):
+        if not group:
+            continue
+        elements.append(Paragraph(heading, chapter_title_style))
+        for r in group:
+            line = ". ".join(x for x in (r.get("authors"), r.get("title"), r.get("year"), r.get("url")) if x)
+            number = f"[{r['n']}] " if r.get("n") else ""
+            elements.append(Paragraph(escape(number + line), body_style))
 
     doc.build(elements)
     return buf.getvalue()

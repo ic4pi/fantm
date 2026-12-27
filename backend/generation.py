@@ -10,6 +10,7 @@ from groq import Groq
 from json_repair import repair_json
 import pricing
 import chat_providers
+import references
 from credits import settle_reservation
 from db import get_pool
 
@@ -22,7 +23,14 @@ MODEL = (os.environ.get("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
 HOUSE_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct"
 
 LENGTH_CHAPTERS = {"short": 5, "medium": 8, "long": 12}
-TYPE_LABELS = {"novel": "novel", "memoir": "memoir", "biography": "biography"}
+TYPE_LABELS = {"novel": "novel", "memoir": "memoir", "biography": "biography", "nonfiction": "nonfiction"}
+
+NONFICTION_RULES = (
+    "This is NONFICTION. State only what is true. Never invent people, quotes, events, dates, statistics or sources. "
+    "Cite with the source's number in square brackets, like [2], right after the claim, and only for what that "
+    "source's text actually says. Leave a claim uncited rather than cite a source that doesn't support it. "
+    "Do not write your own reference list."
+)
 
 
 def _chat(messages, max_tokens=2000, temperature=0.85):
@@ -181,6 +189,13 @@ def generate_outline(book: dict, reference_tables: list = None) -> dict:
             "\nPlanned reveals — each one must land in exactly the chapter given, and no earlier "
             f"chapter's summary may state or imply it:\n{listed_reveals}\n"
         )
+    if book["book_type"] == "nonfiction":
+        refs = (book.get("bible") or {}).get("references") or []
+        system += (
+            " This is NONFICTION: plan chapters around what the sources support, use an empty characters list "
+            "unless real people are central, and make plot_threads the questions the book examines."
+        )
+        bible_block += f"\nSources the book is built on:\n{references.render_sources(refs)}\n"
     user = f"""Create a book outline for a {book['book_type']} with genre "{book['genre']}" and tone "{book['tone']}".
 User's prompt/premise: {book['prompt']}
 {title_block}{bible_block}{characters_block}{world_rules_block}{tables_block}{reveals_block}
@@ -308,6 +323,18 @@ def generate_chapter_content(
         "anything that happens later in the book. "
         "Do not include the chapter title or number in the body, output only the prose content."
     )
+    sources_block = ""
+    if book["book_type"] == "nonfiction":
+        system = (
+            f"You are a master nonfiction writer, writing chapter {chapter} of {total}. "
+            f"Tone: {book['tone']}. Genre: {book['genre']}. "
+            + (f"{style_instruction} " if style_instruction else "")
+            + "Write clear, engaging prose that builds on earlier chapters without repeating them. "
+            + NONFICTION_RULES
+            + " Do not include the chapter title or number in the body, output only the prose content."
+        )
+        refs = (book.get("bible") or {}).get("references") or []
+        sources_block = f"Sources (the only ones you may cite):\n{references.render_sources(refs)}\n\n"
     if chapter == total:
         position = "This is the final chapter — bring the story to a satisfying close."
     else:
@@ -336,7 +363,7 @@ Reference tables the author is tracking (canon — never contradict a logged dat
 
 {position}
 
-This chapter's brief — "{chapter_brief.get('title')}": {chapter_brief.get('summary')}
+{sources_block}This chapter's brief — "{chapter_brief.get('title')}": {chapter_brief.get('summary')}
 
 Write the full chapter now (aim for 700-1200 words)."""
     return _chat_for_chapter(book, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.85)
@@ -407,6 +434,11 @@ async def run_generation(book_id: str):
     )
     try:
         seed_tables = [dict(t) for t in await pool.fetch("select name, columns, rows from book_tables where book_id=$1 order by created_at", book_id)]
+        refs = []
+        if book_doc["book_type"] == "nonfiction":
+            refs = await asyncio.to_thread(references.collect_references, book_doc)
+            book_doc["bible"] = (book_doc.get("bible") or {}) | {"references": refs}
+            await pool.execute("update books set bible=$2 where id=$1", book_id, book_doc["bible"])
         outline = await asyncio.to_thread(generate_outline, book_doc, seed_tables)
         chapters_brief = outline.get("chapters", [])
         title = (book_doc.get("bible") or {}).get("title") or outline.get("title", book_doc["title"])
@@ -451,6 +483,8 @@ async def run_generation(book_id: str):
             content = await asyncio.to_thread(
                 generate_chapter_content, book_doc, brief, idx, len(chapters_brief), reference_tables
             )
+            if refs:
+                content = references.strip_bad_citations(content, refs)
             word_count = len(content.split())
             burn = round(word_count * multiplier)
             await pool.execute(

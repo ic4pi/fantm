@@ -93,12 +93,12 @@ EXTRACT_SYSTEM = (
 )
 
 EXTRACT_SHAPE = """{
-  "book_type": "novel | memoir | biography, or \\"\\" if unclear",
+  "book_type": "novel | memoir | biography | nonfiction, or \\"\\" if unclear",
   "title": "",
   "prompt": "the core premise / pitch of the book",
   "genre": "", "tone": "",
-  "subject": "memoir/biography only: whose life",
-  "period": "memoir/biography only: years covered",
+  "subject": "memoir/biography/nonfiction only: whose life or what subject",
+  "period": "memoir/biography/nonfiction only: years covered",
   "setting": "", "backstory": "",
   "themes": ["short theme"],
   "pov": "first_person | third_limited | third_omniscient | second_person, or \\"\\"",
@@ -108,6 +108,7 @@ EXTRACT_SHAPE = """{
   "chapter_outline": "chapter-by-chapter plan, one line per chapter, if the notes have one",
   "timeline": "dated or ordered sequence of events, if the notes have one",
   "world_rules": ["special rule of how this world works"],
+  "sources": ["nonfiction only: one reference per item, link or citation exactly as written"],
   "characters": [{"name": "", "role": "", "description": ""}],
   "tables": [{"name": "e.g. Schedule", "columns": ["Col A", "Col B"], "rows": [{"Col A": "", "Col B": ""}]}]
 }"""
@@ -136,6 +137,7 @@ def merge_extractions(parts: list[dict]) -> dict:
     long_text = {"setting": [], "backstory": [], "style_notes": [], "influences": [], "special_instructions": [],
                  "chapter_outline": [], "timeline": []}
     themes, rules, characters, tables = [], [], {}, {}
+    sources = []
 
     for p in parts:
         for k in out:
@@ -150,6 +152,9 @@ def merge_extractions(parts: list[dict]) -> dict:
         for r in p.get("world_rules") or []:
             if _s(r) and _s(r).lower() not in (x.lower() for x in rules):
                 rules.append(_s(r))
+        for s in p.get("sources") or []:
+            if _s(s) and _s(s) not in sources:
+                sources.append(_s(s))
         for c in p.get("characters") or []:
             if not isinstance(c, dict) or not _s(c.get("name")):
                 continue
@@ -169,7 +174,7 @@ def merge_extractions(parts: list[dict]) -> dict:
                 if isinstance(row, dict):
                     prev["rows"].append({str(k).strip(): str(v) for k, v in row.items()})
 
-    if out["book_type"] not in ("novel", "memoir", "biography"):
+    if out["book_type"] not in ("novel", "memoir", "biography", "nonfiction"):
         out["book_type"] = ""
     if out["pov"] not in ("first_person", "third_limited", "third_omniscient", "second_person"):
         out["pov"] = ""
@@ -182,6 +187,7 @@ def merge_extractions(parts: list[dict]) -> dict:
         out[k] = "\n\n".join(long_text[k])[:n]
     out["themes"] = themes[:15]
     out["world_rules"] = rules[:30]
+    out["sources"] = [s[:1000] for s in sources[:20]]
     out["characters"] = [
         {"name": c["name"][:100], "role": c["role"][:100], "description": c["description"][:500]}
         for c in list(characters.values())[:12]
@@ -200,6 +206,7 @@ _LABELS = {
     "STYLE NOTES": "style_notes", "INFLUENCES": "influences",
     "SPECIAL INSTRUCTIONS": "special_instructions", "CHAPTER OUTLINE": "chapter_outline",
     "TIMELINE": "timeline", "WORLD RULES": "world_rules", "SUBJECT": "subject", "PERIOD": "period",
+    "SOURCES": "sources", "REFERENCES": "sources",
 }
 _LABEL_RE = re.compile(r"^([A-Z][A-Z ]{1,25}):[ \t]*(.*)$")
 
@@ -234,11 +241,12 @@ def parse_labelled(text: str) -> dict | None:
     part = {k: block(k) for k in ("book_type", "title", "genre", "tone", "prompt", "setting", "backstory",
                                   "style_notes", "influences", "special_instructions", "chapter_outline",
                                   "timeline", "subject", "period")}
-    part["book_type"] = part["book_type"].lower()
+    part["book_type"] = part["book_type"].lower().replace("-", "").replace(" ", "")
     part["pov"] = pov
     part["themes"] = [t.strip() for t in re.split(r"[,\n]", block("themes")) if t.strip()]
     part["world_rules"] = [r.strip() for r in block("world_rules").splitlines() if r.strip()]
     part["characters"] = chars
+    part["sources"] = [s.strip() for s in block("sources").splitlines() if s.strip()]
     return part
 
 

@@ -14,6 +14,7 @@ const BOOK_TYPES = [
   { value: "novel", label: "Novel" },
   { value: "memoir", label: "Memoir" },
   { value: "biography", label: "Biography" },
+  { value: "nonfiction", label: "Nonfiction" },
 ];
 
 const LENGTHS = [
@@ -81,6 +82,7 @@ export default function CreateBook() {
   const [backstory, setBackstory] = useState(draft.backstory ?? "");
   const [chapterOutline, setChapterOutline] = useState(draft.chapterOutline ?? "");
   const [timeline, setTimeline] = useState(draft.timeline ?? "");
+  const [sources, setSources] = useState(draft.sources ?? "");
   const [worldRules, setWorldRules] = useState(draft.worldRules ?? []);
   const [newRule, setNewRule] = useState("");
   const [characters, setCharacters] = useState(draft.characters ?? []);
@@ -130,7 +132,7 @@ export default function CreateBook() {
       localStorage.setItem(
         DRAFT_KEY,
         JSON.stringify({
-          bookType, title, prompt, subject, period, setting, backstory, themes, chapterOutline, timeline, worldRules, reveals, characters, tables,
+          bookType, title, prompt, subject, period, setting, backstory, themes, chapterOutline, timeline, sources, worldRules, reveals, characters, tables,
           genre, tone, pov, styleNotes, influences, specialInstructions, length, style, chimeraA, chimeraB,
         })
       );
@@ -138,7 +140,7 @@ export default function CreateBook() {
       // best-effort — private browsing / storage full shouldn't block writing
     }
   }, [
-    bookType, title, prompt, subject, period, setting, backstory, themes, chapterOutline, timeline, worldRules, reveals, characters, tables,
+    bookType, title, prompt, subject, period, setting, backstory, themes, chapterOutline, timeline, sources, worldRules, reveals, characters, tables,
     genre, tone, pov, styleNotes, influences, specialInstructions, length, style, chimeraA, chimeraB,
   ]);
 
@@ -156,6 +158,7 @@ export default function CreateBook() {
       ["backstory", backstory, setBackstory, "backstory"],
       ["chapter outline", chapterOutline, setChapterOutline, "chapter_outline"],
       ["timeline", timeline, setTimeline, "timeline"],
+      ["sources", sources, setSources, "sources"],
       ["genre", genre, setGenre, "genre"],
       ["tone", tone, setTone, "tone"],
       ["point of view", pov, setPov, "pov"],
@@ -165,10 +168,11 @@ export default function CreateBook() {
     ];
     if (data.book_type && !prompt.trim()) setBookType(data.book_type);
     for (const [label, current, set, key] of textFields) {
-      if (!data[key]) continue;
+      const value = Array.isArray(data[key]) ? data[key].join("\n") : data[key];
+      if (!value) continue;
       if (current.trim()) kept.push(label);
       else {
-        set(data[key]);
+        set(value);
         filled.push(label);
       }
     }
@@ -253,10 +257,18 @@ export default function CreateBook() {
     setError("");
     try {
       const isLife = bookType !== "novel";
+      const isNonfiction = bookType === "nonfiction";
+      const sourceList = sources.split("\n").map((x) => x.trim()).filter(Boolean);
+      if (isNonfiction && (sourceList.length > 20 || sourceList.some((x) => x.length > 1000))) {
+        setError("Sources: up to 20 lines, 1,000 characters each.");
+        setLoading(false);
+        return;
+      }
       const payload = {
         book_type: bookType, title, prompt, setting, backstory, themes,
         subject: isLife ? subject : "", period: isLife ? period : "",
-        chapter_outline: chapterOutline, timeline, world_rules: worldRules, reveals,
+        chapter_outline: chapterOutline, timeline, world_rules: isNonfiction ? [] : worldRules, reveals: isNonfiction ? [] : reveals,
+        sources: isNonfiction ? sourceList : [],
         characters, genre, tone, pov, style_notes: styleNotes, influences, special_instructions: specialInstructions, length, style,
         tables: tables.map(({ name, columns, rows }) => ({ name, columns, rows })),
       };
@@ -330,7 +342,7 @@ export default function CreateBook() {
       <form onSubmit={handleSubmit} className="space-y-8 font-mono text-sm">
         <div>
           <label className="block text-muted-foreground mb-2">book type</label>
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {BOOK_TYPES.map((t) => (
               <button
                 type="button"
@@ -399,6 +411,23 @@ export default function CreateBook() {
                 data-testid="create-book-period-input"
               />
             </div>
+          </div>
+        )}
+
+        {bookType === "nonfiction" && (
+          <div>
+            <label className="block text-muted-foreground mb-2">sources <span className="opacity-60">(optional — one per line, up to 20)</span></label>
+            <textarea
+              rows={5}
+              value={sources}
+              onChange={(e) => setSources(e.target.value)}
+              placeholder={"https://en.wikipedia.org/wiki/Lighthouse\nJane Smith, Lights at Sea (1998) — says new lamps cut wrecks"}
+              className="w-full bg-transparent border border-border focus:border-primary outline-none px-3 py-2 resize-none"
+              data-testid="create-book-sources-input"
+            />
+            <p className="text-[10px] text-muted-foreground mt-1 opacity-70">
+              Only real sources are cited. For books and articles, add what they say. Leave blank and they're looked up for you. Check citations before publishing.
+            </p>
           </div>
         )}
 
@@ -481,6 +510,7 @@ export default function CreateBook() {
           </p>
         </div>
 
+        {bookType !== "nonfiction" && (
         <div>
           <label className="block text-muted-foreground mb-2">
             world rules <span className="opacity-60">(optional — special logic, satire hooks, "fucked up things" the story can draw on)</span>
@@ -519,13 +549,16 @@ export default function CreateBook() {
             </div>
           )}
         </div>
+        )}
 
+        {bookType !== "nonfiction" && (
         <div>
           <label className="block text-muted-foreground mb-2">
             reveals <span className="opacity-60">(optional — twists and secrets, each kept from the writer until its chapter)</span>
           </label>
           <RevealsInput reveals={reveals} onChange={setReveals} testId="create-book-reveal" />
         </div>
+        )}
 
         <div>
           <label className="block text-muted-foreground mb-2">characters <span className="opacity-60">(optional — up to {MAX_CHARACTERS})</span></label>

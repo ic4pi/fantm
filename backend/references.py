@@ -1,0 +1,193 @@
+"""Real sources for nonfiction books.
+
+A model asked for citations will make them up, so it only ever gets sources
+that were actually read: the author's own lines and links, or, when there are
+none, results from Wikipedia and Crossref (Open Library has no text to cite,
+so its books are listed as further reading). A source with text gets a number
+and can be cited; one without gets n=None.
+"""
+import html
+import ipaddress
+import logging
+import re
+import socket
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+MAX_SOURCES = 20
+EXCERPT_CHARS = 1500
+MAX_PAGE_BYTES = 1_000_000
+HEADERS = {"User-Agent": "fantm.ink/1.0 (https://fantm.ink)"}
+
+
+def is_public_url(url: str) -> bool:
+    """Authors paste links and this server fetches them, so anything that
+    resolves to a private or local address is refused."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+        return bool(infos) and all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+    except (OSError, ValueError):
+        return False
+
+
+def _plain(markup: str) -> str:
+    markup = re.sub(r"(?is)<(script|style|nav|header|footer|noscript)\b.*?</\1>", " ", markup)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
+
+
+def read_link(url: str):
+    """(title, text) of a public web page, or None if it can't be read."""
+    try:
+        with httpx.Client(timeout=15, headers=HEADERS) as http:
+            for _ in range(4):
+                if not is_public_url(url):
+                    return None
+                with http.stream("GET", url) as r:
+                    if r.is_redirect:
+                        url = urljoin(url, r.headers["location"])
+                        continue
+                    r.raise_for_status()
+                    kind = r.headers.get("content-type", "")
+                    if not ("text/" in kind or "html" in kind):
+                        return None
+                    data = b""
+                    for chunk in r.iter_bytes():
+                        data += chunk
+                        if len(data) >= MAX_PAGE_BYTES:
+                            break
+                    page = data.decode(r.encoding or "utf-8", errors="replace")
+                title = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+                text = _plain(page)
+                if not text:
+                    return None
+                return (_plain(title.group(1)) if title else url)[:300], text[:EXCERPT_CHARS]
+    except Exception as e:
+        logger.warning("Could not read source %s: %s", url, e)
+    return None
+
+
+def _ref(title, authors="", year="", url="", excerpt=""):
+    return {"title": title, "authors": authors, "year": str(year or ""), "url": url, "excerpt": excerpt[:EXCERPT_CHARS]}
+
+
+def _get_json(url, params):
+    r = httpx.get(url, params=params, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def _wikipedia(query):
+    data = _get_json("https://en.wikipedia.org/w/api.php", {
+        "action": "query", "format": "json", "generator": "search", "gsrsearch": query, "gsrlimit": 3,
+        "prop": "extracts|info", "exintro": 1, "explaintext": 1, "exlimit": "max", "inprop": "url",
+    })
+    pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+    return [_ref(p["title"], "Wikipedia", url=p.get("fullurl", ""), excerpt=p.get("extract", "")) for p in pages]
+
+
+def _crossref(query):
+    data = _get_json("https://api.crossref.org/works", {"query": query, "rows": 4, "filter": "has-abstract:true"})
+    out = []
+    for w in data.get("message", {}).get("items", []):
+        if not w.get("title"):
+            continue
+        authors = ", ".join(f"{a.get('given', '')} {a.get('family', '')}".strip() for a in w.get("author", [])[:3])
+        year = ((w.get("issued", {}).get("date-parts") or [[None]])[0] or [None])[0]
+        out.append(_ref(_plain(w["title"][0]), authors, year, w.get("URL", ""), _plain(w.get("abstract", ""))))
+    return out
+
+
+def _open_library(query):
+    data = _get_json("https://openlibrary.org/search.json", {
+        "q": query, "limit": 3, "fields": "key,title,author_name,first_publish_year",
+    })
+    return [
+        _ref(d["title"], ", ".join(d.get("author_name", [])[:3]), d.get("first_publish_year"),
+             f"https://openlibrary.org{d['key']}")
+        for d in data.get("docs", []) if d.get("title") and d.get("key")
+    ]
+
+
+def search_all(query: str) -> list:
+    results = []
+    for search in (_wikipedia, _crossref, _open_library):
+        try:
+            results += search(query)
+        except Exception as e:
+            logger.warning("%s failed for %r: %s", search.__name__, query, e)
+    return results
+
+
+def search_queries(book: dict) -> list:
+    """Short search terms: a whole premise paragraph finds nothing."""
+    from generation import _chat, _parse_json_loose
+
+    bible = book.get("bible") or {}
+    about = f"{bible.get('subject', '')} {bible.get('period', '')}\n{book.get('prompt', '')[:1500]}".strip()
+    try:
+        raw = _chat([{"role": "user", "content": (
+            "Give 3 short encyclopedia search queries (2-5 words each) for researching this nonfiction book. "
+            f'Respond ONLY with JSON: {{"queries": ["..."]}}\n\n{about}'
+        )}], max_tokens=200, temperature=0.2)
+        queries = [q.strip() for q in _parse_json_loose(raw).get("queries", []) if isinstance(q, str) and q.strip()]
+        if queries:
+            return queries[:3]
+    except Exception as e:
+        logger.warning("Could not build search queries: %s", e)
+    return [bible.get("subject") or bible.get("title") or " ".join(book.get("prompt", "").split()[:8])]
+
+
+def _from_author(line: str) -> dict:
+    link = re.search(r"https?://\S+", line)
+    if not link:
+        return _ref(line, excerpt=line)
+    url = link.group(0).rstrip(".,;)")
+    note = line.replace(link.group(0), "").strip(" -—:|")
+    page = read_link(url)
+    if page:
+        title, text = page
+        return _ref(title, url=url, excerpt=f"Author's note: {note}\n{text}" if note else text)
+    return _ref(note or url, url=url, excerpt=note)
+
+
+def collect_references(book: dict) -> list:
+    """The book's reference list, citable entries first and numbered from 1."""
+    lines = [s.strip() for s in (book.get("bible") or {}).get("sources") or [] if s.strip()]
+    if lines:
+        found = [_from_author(s) for s in lines[:MAX_SOURCES]]
+    else:
+        seen, found = set(), []
+        for query in search_queries(book):
+            for r in search_all(query):
+                key = r["url"] or r["title"]
+                if key not in seen:
+                    seen.add(key)
+                    found.append(r)
+    citable = [r for r in found if r["excerpt"]][:MAX_SOURCES]
+    if not citable:
+        raise RuntimeError(
+            "No readable sources found. Add your own sources (with a line on what each says) and try again."
+        )
+    other = [r for r in found if not r["excerpt"]][:MAX_SOURCES - len(citable)]
+    return [{"n": i, **r} for i, r in enumerate(citable, 1)] + [{"n": None, **r} for r in other]
+
+
+def render_sources(refs: list) -> str:
+    return "\n\n".join(f"[{r['n']}] {r['title']}\n{r['excerpt']}" for r in refs if r.get("n"))
+
+
+def strip_bad_citations(text: str, refs: list) -> str:
+    """Drop citation numbers that point at no real source."""
+    valid = {r["n"] for r in refs if r.get("n")}
+
+    def fix(m):
+        kept = [n for n in re.findall(r"\d+", m.group(2)) if int(n) in valid]
+        return f"{m.group(1)}[{', '.join(kept)}]" if kept else ""
+
+    return re.sub(r"([ \t]*)\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]", fix, text)

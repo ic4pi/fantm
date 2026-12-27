@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -44,7 +44,7 @@ class TableSeedIn(BaseModel):
 
 
 class CreateBookIn(BaseModel):
-    book_type: str = Field(pattern="^(novel|memoir|biography)$")
+    book_type: str = Field(pattern="^(novel|memoir|biography|nonfiction)$")
     prompt: str = Field(min_length=10, max_length=4000)
     title: str = Field("", max_length=200)
     genre: str = ""
@@ -62,6 +62,7 @@ class CreateBookIn(BaseModel):
     timeline: str = Field("", max_length=6000)
     world_rules: list[str] = Field(default_factory=list, max_length=30)
     reveals: list[RevealIn] = Field(default_factory=list, max_length=30)
+    sources: list[Annotated[str, Field(max_length=1000)]] = Field(default_factory=list, max_length=20)
     characters: list[CharacterSeedIn] = Field(default_factory=list, max_length=12)
     tables: list[TableSeedIn] = Field(default_factory=list, max_length=MAX_TABLES_PER_BOOK)
     length: str = Field(pattern="^(short|medium|long)$")
@@ -249,6 +250,8 @@ async def create_book(body: CreateBookIn, user=Depends(get_current_user)):
         for k, v in body.model_dump(include=set(BIBLE_FIELDS)).items()
     }
     bible["reveals"] = [r.model_dump() for r in body.reveals]
+    if body.book_type == "nonfiction":
+        bible["sources"] = [s.strip() for s in body.sources if s.strip()]
     title = body.title.strip()
     if title:
         bible["title"] = title

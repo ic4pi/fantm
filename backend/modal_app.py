@@ -1,7 +1,7 @@
 """fantm API on Modal.
 
-Generation is an in-process asyncio task. Polling the book every 2.5s keeps
-the container warm for the length of a run; scaledown_window covers a pause.
+Each book is written by its own `write_book` job, so it doesn't depend on the
+web server staying up. A job that dies is restarted when the book is next opened.
 
     modal secret create fantm-env \
       DATABASE_URL='postgresql://...' \
@@ -32,6 +32,20 @@ image = (
 @app.function(
     image=image,
     secrets=[modal.Secret.from_name("fantm-env")],
+    timeout=7200,
+)
+async def write_book(book_id: str):
+    import sys
+
+    sys.path.insert(0, "/root/backend")
+    from generation import run_generation
+
+    await run_generation(book_id)
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("fantm-env")],
     timeout=3600,
     scaledown_window=600,
 )
@@ -40,6 +54,9 @@ def web():
     import sys
 
     sys.path.insert(0, "/root/backend")
+    import books
     from server import app as fastapi_app
+
+    books.spawn_generation = write_book.spawn.aio
 
     return fastapi_app

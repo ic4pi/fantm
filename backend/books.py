@@ -19,6 +19,36 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/books")
 
+# Set by modal_app so each book is written in its own job. Unset (local runs),
+# the book is written inside this process.
+spawn_generation = None
+
+# No save for this long means whatever was writing the book has died.
+STALLED_AFTER_MINUTES = 10
+
+
+async def start_generation(book_id: str):
+    if spawn_generation:
+        await spawn_generation(book_id)
+    else:
+        asyncio.create_task(run_generation(book_id))
+
+
+async def _resume_if_stalled(book: dict):
+    """Restart a book whose writer died. Bumping updated_at in the same query
+    is the claim, so repeated polls start it only once."""
+    if book["status"] not in ("pending", "generating") or book["settled"]:
+        return
+    pool = await get_pool()
+    claimed = await pool.execute(
+        "update books set updated_at=now() where id=$1 and settled=false "
+        "and updated_at < now() - make_interval(mins => $2)",
+        book["id"], STALLED_AFTER_MINUTES,
+    )
+    if claimed == "UPDATE 1":
+        logger.warning("Resuming stalled book %s", book["id"])
+        await start_generation(str(book["id"]))
+
 
 class CharacterSeedIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -297,7 +327,7 @@ async def create_book(body: CreateBookIn, user=Depends(get_current_user)):
             [(book_doc["id"], t.name, t.columns, t.rows, now) for t in body.tables],
         )
 
-    asyncio.create_task(run_generation(book_id))
+    await start_generation(book_id)
     return serialize_book(book_doc)
 
 
@@ -313,7 +343,9 @@ async def list_books(user=Depends(get_current_user)):
 
 @router.get("/{book_id}")
 async def get_book(book_id: str, user=Depends(get_current_user)):
-    return serialize_book(await _get_owned_book(book_id, user))
+    book = await _get_owned_book(book_id, user)
+    await _resume_if_stalled(book)
+    return serialize_book(book)
 
 
 @router.patch("/{book_id}/bible")

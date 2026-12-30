@@ -424,6 +424,8 @@ async def run_generation(book_id: str):
     if not book_row:
         return
     book_doc = dict(book_row)
+    if book_doc["settled"] or book_doc["status"] in ("completed", "failed"):
+        return
     user_id = str(book_doc["user_id"])
     reserved = book_doc.get("reserved_nc", 0)
     actual_burn = 0
@@ -433,28 +435,45 @@ async def run_generation(book_id: str):
         style_secondary_b=book_doc.get("style_secondary_b"),
     )
     try:
-        seed_tables = [dict(t) for t in await pool.fetch("select name, columns, rows from book_tables where book_id=$1 order by created_at", book_id)]
-        refs = []
-        if book_doc["book_type"] == "nonfiction":
-            refs = await asyncio.to_thread(references.collect_references, book_doc)
-            book_doc["bible"] = (book_doc.get("bible") or {}) | {"references": refs}
-            await pool.execute("update books set bible=$2 where id=$1", book_id, book_doc["bible"])
-        outline = await asyncio.to_thread(generate_outline, book_doc, seed_tables)
-        chapters_brief = outline.get("chapters", [])
-        title = (book_doc.get("bible") or {}).get("title") or outline.get("title", book_doc["title"])
-        premise = outline.get("premise", "")
-        cover_image_url = build_cover_url(book_id, title, premise)
-        await pool.execute(
-            """update books set title=$2, premise=$3, characters=$4, plot_threads=$5, outline=$6,
-                 total_chapters=$7, cover_image_url=$8, status='generating', updated_at=$9
-               where id=$1""",
-            book_id, title, premise, outline.get("characters", []), outline.get("plot_threads", []),
-            chapters_brief, len(chapters_brief), cover_image_url, datetime.now(timezone.utc),
-        )
-        book_row = await pool.fetchrow("select * from books where id = $1", book_id)
-        book_doc = dict(book_row)
+        chapters_brief = book_doc.get("outline") or []
+        refs = (book_doc.get("bible") or {}).get("references") or []
+        if not chapters_brief:
+            seed_tables = [dict(t) for t in await pool.fetch("select name, columns, rows from book_tables where book_id=$1 order by created_at", book_id)]
+            refs = []
+            if book_doc["book_type"] == "nonfiction":
+                refs = await asyncio.to_thread(references.collect_references, book_doc)
+                book_doc["bible"] = (book_doc.get("bible") or {}) | {"references": refs}
+                await pool.execute("update books set bible=$2 where id=$1", book_id, book_doc["bible"])
+            outline = await asyncio.to_thread(generate_outline, book_doc, seed_tables)
+            chapters_brief = outline.get("chapters", [])
+            title = (book_doc.get("bible") or {}).get("title") or outline.get("title", book_doc["title"])
+            premise = outline.get("premise", "")
+            cover_image_url = build_cover_url(book_id, title, premise)
+            await pool.execute(
+                """update books set title=$2, premise=$3, characters=$4, plot_threads=$5, outline=$6,
+                     total_chapters=$7, cover_image_url=$8, status='generating', updated_at=$9
+                   where id=$1""",
+                book_id, title, premise, outline.get("characters", []), outline.get("plot_threads", []),
+                chapters_brief, len(chapters_brief), cover_image_url, datetime.now(timezone.utc),
+            )
+            book_row = await pool.fetchrow("select * from books where id = $1", book_id)
+            book_doc = dict(book_row)
+
+        # Anything already saved by an earlier run that died stays; a chapter it
+        # was halfway through is thrown away and written again.
+        await pool.execute("delete from chapters where book_id=$1 and status<>'done'", book_id)
+        saved = {r["index"]: r for r in await pool.fetch(
+            "select index, content, word_count from chapters where book_id=$1 order by index", book_id)}
+        actual_burn = sum(round(r["word_count"] * multiplier) for r in saved.values())
+        if saved:
+            # The run may have died before recording its last chapter's summary.
+            state = await asyncio.to_thread(update_story_state, book_doc, saved[max(saved)]["content"], len(chapters_brief))
+            book_doc["running_summary"] = state.get("running_summary", book_doc.get("running_summary", ""))
+            await pool.execute("update books set running_summary=$2 where id=$1", book_id, book_doc["running_summary"])
 
         for idx, brief in enumerate(chapters_brief):
+            if idx in saved:
+                continue
             chapter_row = await pool.fetchrow(
                 """insert into chapters (book_id, index, title, content, word_count, status, image_url, created_at, updated_at)
                    values ($1,$2,$3,'',0,'generating',$4,$5,$5) returning id""",
@@ -512,9 +531,11 @@ async def run_generation(book_id: str):
         # requested; this reconciles it against the words actually written, so
         # a book that came in under estimate refunds the difference and one
         # that failed part-way only charges for the chapters it produced.
-        # Guarded by a one-shot flag: settling twice would refund twice.
+        # Guarded by a one-shot flag: settling twice would refund twice. A run
+        # that was cancelled mid-book keeps the hold, so it can be resumed.
         claimed = await pool.execute(
-            "update books set settled=true, burned_nc=$2 where id=$1 and settled=false",
+            "update books set settled=true, burned_nc=$2 where id=$1 and settled=false "
+            "and status in ('completed','failed')",
             book_id, actual_burn,
         )
         if claimed == "UPDATE 1":

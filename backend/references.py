@@ -42,7 +42,7 @@ def _plain(markup: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
 
 
-def read_link(url: str):
+def read_link(url: str, limit: int = EXCERPT_CHARS):
     """(title, text) of a public web page, or None if it can't be read."""
     try:
         with httpx.Client(timeout=15, headers=HEADERS) as http:
@@ -67,7 +67,7 @@ def read_link(url: str):
                 text = _plain(page)
                 if not text:
                     return None
-                return (_plain(title.group(1)) if title else url)[:300], text[:EXCERPT_CHARS]
+                return (_plain(title.group(1)) if title else url)[:300], text[:limit]
     except Exception as e:
         logger.warning("Could not read source %s: %s", url, e)
     return None

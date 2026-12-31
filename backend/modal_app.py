@@ -46,6 +46,20 @@ async def write_book(book_id: str):
 @app.function(
     image=image,
     secrets=[modal.Secret.from_name("fantm-env")],
+    timeout=3600,
+)
+async def check_book(book_id: str):
+    import sys
+
+    sys.path.insert(0, "/root/backend")
+    from factcheck import run_factcheck
+
+    await run_factcheck(book_id)
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("fantm-env")],
     timeout=600,
 )
 async def preview(book_id: str, chapter: int) -> str:
@@ -79,5 +93,6 @@ def web():
     from server import app as fastapi_app
 
     books.spawn_generation = write_book.spawn.aio
+    books.spawn_factcheck = check_book.spawn.aio
 
     return fastapi_app

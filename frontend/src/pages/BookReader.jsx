@@ -5,6 +5,7 @@ import api, { formatApiErrorDetail } from "@/lib/api";
 import { InsufficientCreditsModal } from "@/components/InsufficientCreditsModal";
 import BookTables from "@/components/BookTables";
 import StoryBible from "@/components/StoryBible";
+import FactCheck from "@/components/FactCheck";
 import { PenLine, Save, FileDown, ImageOff, Lock, Zap } from "lucide-react";
 
 const ILLUSTRATION_UNLOCK_COST = 2000;
@@ -24,6 +25,7 @@ export default function BookReader() {
   const { data: book, refetch: refetchBook } = useQuery({
     queryKey: ["book", id],
     queryFn: async () => (await api.get(`/books/${id}`)).data,
+    refetchInterval: (query) => (query.state.data?.factcheck?.status === "running" ? 5000 : false),
   });
 
   const { data: chapters, refetch } = useQuery({
@@ -145,7 +147,7 @@ export default function BookReader() {
           <p className="font-mono text-xs text-muted-foreground tracking-wide">Chapter {activeIdx + 1} of {chapters.length}</p>
           {!editing ? (
             <button
-              onClick={() => setEditing(true)}
+              onClick={() => { setDraft(active.content); setEditing(true); }}
               className="flex items-center gap-1.5 text-xs font-mono uppercase text-muted-foreground hover:text-primary transition-colors"
               data-testid="reader-edit-button"
             >
@@ -200,6 +202,9 @@ export default function BookReader() {
           <div className="reader-dropcap font-serif text-lg leading-relaxed whitespace-pre-wrap text-foreground/90" data-testid="reader-chapter-content">
             {active?.content}
           </div>
+        )}
+        {book.book_type === "nonfiction" && book.status === "completed" && (
+          <FactCheck bookId={id} report={book.factcheck} onChange={async () => { await refetchBook(); await refetch(); }} />
         )}
         {references.length > 0 && (
           <section className="mt-12 border-t border-border pt-6 font-mono text-xs space-y-2" data-testid="reader-references">

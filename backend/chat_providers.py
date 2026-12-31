@@ -85,10 +85,10 @@ def _anthropic_chat(model: str, messages: list, max_tokens: int, temperature: fl
         "anthropic-version": ANTHROPIC_VERSION,
         "Content-Type": "application/json",
     }
+    # No temperature: current Claude models reject it with a 400.
     payload = {
         "model": model,
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "messages": conversation,
     }
     if system:

@@ -1,7 +1,8 @@
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -12,6 +13,7 @@ import pricing
 from credits import ensure_monthly_stipend, get_balance, release_reservation, reserve_credits
 from db import get_pool
 from deps import get_current_user, to_uuid
+from factcheck import run_factcheck
 from generation import LENGTH_CHAPTERS, run_generation
 from pdf_export import build_book_pdf
 
@@ -22,6 +24,10 @@ router = APIRouter(prefix="/api/books")
 # Set by modal_app so each book is written in its own job. Unset (local runs),
 # the book is written inside this process.
 spawn_generation = None
+
+spawn_factcheck = None
+# A check still "running" after this long died; it can be started again, unpaid.
+FACTCHECK_STALLED_SECONDS = 1800
 
 # No save for this long means whatever was writing the book has died.
 STALLED_AFTER_MINUTES = 10
@@ -180,6 +186,7 @@ def serialize_book(b: dict) -> dict:
         "current_chapter": b.get("current_chapter", 0),
         "status": b.get("status", "pending"),
         "error": b.get("error"),
+        "factcheck": b.get("factcheck"),
         "cover_image_url": b.get("cover_image_url") if reveal else None,
         "has_cover_image": bool(b.get("cover_image_url")),
         "illustrations_unlocked": reveal,
@@ -424,6 +431,88 @@ async def unlock_illustrations(book_id: str, user=Depends(get_current_user)):
         await release_reservation(str(user["id"]), cost, f"Refund: illustrations already unlocked for '{book.get('title', 'book')}'", related_book_id=book_id)
         return serialize_book(book | {"illustrations_unlocked": True})
     return serialize_book(dict(updated))
+
+
+async def _start_factcheck_job(book_id: str):
+    if spawn_factcheck:
+        await spawn_factcheck(book_id)
+    else:
+        asyncio.create_task(run_factcheck(book_id))
+
+
+@router.post("/{book_id}/factcheck")
+async def start_factcheck(book_id: str, user=Depends(get_current_user)):
+    book = await _get_owned_book(book_id, user)
+    if book.get("book_type") != "nonfiction" or book.get("status") != "completed":
+        raise HTTPException(400, "Only a finished nonfiction book can be fact checked.")
+    report = book.get("factcheck") or {}
+    now = datetime.now(timezone.utc)
+    pool = await get_pool()
+    if report.get("status") == "done":
+        return serialize_book(book)
+    if report.get("status") == "running":
+        age = (now - datetime.fromisoformat(report["started_at"])).total_seconds()
+        if age > FACTCHECK_STALLED_SECONDS:
+            fresh = report | {"started_at": now.isoformat()}
+            claimed = await pool.execute(
+                "update books set factcheck=$2 where id=$1 and factcheck->>'started_at'=$3",
+                book["id"], fresh, report["started_at"])
+            if claimed == "UPDATE 1":
+                await _start_factcheck_job(str(book["id"]))
+            return serialize_book(book | {"factcheck": fresh})
+        return serialize_book(book)
+
+    cost = pricing.FACTCHECK_COST
+    title = book.get("title", "book")
+    if await reserve_credits(str(user["id"]), cost, f"Fact check of '{title}'",
+                             tx_type="purchase", related_book_id=book_id) is None:
+        balance = await get_balance(str(user["id"]))
+        raise HTTPException(402, f"Not enough Neural Credits. A fact check costs {cost} NC, you have {balance} NC.")
+    report = {"status": "running", "started_at": now.isoformat(), "cost": cost, "flags": []}
+    claimed = await pool.execute(
+        "update books set factcheck=$2 where id=$1 and (factcheck is null or factcheck->>'status'='failed')",
+        book["id"], report)
+    if claimed != "UPDATE 1":
+        await release_reservation(str(user["id"]), cost, f"Refund: '{title}' is already being checked", related_book_id=book_id)
+        return serialize_book(await _get_owned_book(book_id, user))
+    await _start_factcheck_job(str(book["id"]))
+    return serialize_book(book | {"factcheck": report})
+
+
+class ResolveFlagIn(BaseModel):
+    action: Literal["keep", "remove", "rewrite"]
+    text: str = Field("", max_length=2000)
+
+
+@router.post("/{book_id}/factcheck/{flag_id}")
+async def resolve_flag(book_id: str, flag_id: int, body: ResolveFlagIn, user=Depends(get_current_user)):
+    book = await _get_owned_book(book_id, user)
+    if body.action == "rewrite" and not body.text.strip():
+        raise HTTPException(400, "Write the replacement sentence first.")
+    pool = await get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        report = await conn.fetchval("select factcheck from books where id=$1 for update", book["id"])
+        flag = next((f for f in (report or {}).get("flags", []) if f["id"] == flag_id), None)
+        if not flag:
+            raise HTTPException(404, "Flag not found")
+        if flag["resolution"]:
+            raise HTTPException(409, "You already decided this one.")
+        if body.action != "keep":
+            content = await conn.fetchval(
+                "select content from chapters where id=$1 and book_id=$2 for update",
+                to_uuid(flag["chapter_id"], "Chapter not found"), book["id"])
+            if content is None or flag["sentence"] not in content:
+                raise HTTPException(409, "That sentence has changed since the check. Edit the chapter instead.")
+            new = body.text.strip() if body.action == "rewrite" else ""
+            content = content.replace(flag["sentence"], new, 1)
+            content = re.sub(r"(?<=\S)[ \t]{2,}", " ", content)
+            content = re.sub(r"\n{3,}", "\n\n", content).strip()
+            await conn.execute(
+                "update chapters set content=$2, word_count=$3, updated_at=now() where id=$1",
+                to_uuid(flag["chapter_id"], "Chapter not found"), content, len(content.split()))
+        flag["resolution"] = {"keep": "kept", "remove": "removed", "rewrite": "rewritten"}[body.action]
+        await conn.execute("update books set factcheck=$2 where id=$1", book["id"], report)
+    return serialize_book(book | {"factcheck": report})
 
 
 @router.delete("/{book_id}")

@@ -46,6 +46,27 @@ async def write_book(book_id: str):
 @app.function(
     image=image,
     secrets=[modal.Secret.from_name("fantm-env")],
+    timeout=600,
+)
+async def preview(book_id: str, chapter: int) -> str:
+    import sys
+
+    sys.path.insert(0, "/root/backend")
+    from generation import preview_chapter
+
+    return await preview_chapter(book_id, chapter)
+
+
+@app.local_entrypoint()
+def test_chapter(book_id: str, chapter: int = 1):
+    """modal run backend/modal_app.py::test_chapter --book-id <id>
+    Prints one rewritten chapter. Saves and charges nothing. Chapter 0 is the first section."""
+    print(preview.remote(book_id, chapter))
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("fantm-env")],
     timeout=3600,
     scaledown_window=600,
 )

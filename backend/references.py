@@ -11,7 +11,8 @@ import ipaddress
 import logging
 import re
 import socket
-from urllib.parse import urljoin, urlparse
+import time
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -156,11 +157,83 @@ def _from_author(line: str) -> dict:
     return _ref(note or url, url=url, excerpt=note)
 
 
+BIBLE_API = "https://bible-api.com/"
+PASSAGES_PER_CHAPTER = 6
+
+
+def is_bible_book(book: dict) -> bool:
+    bible = book.get("bible") or {}
+    about = f"{bible.get('subject', '')} {bible.get('title', '')} {book.get('prompt', '')}"
+    return bool(re.search(r"(?i)\b(bible|biblical|scriptures?|gospels?|genesis|(old|new) testament)\b", about))
+
+
+def fetch_passage(reference: str):
+    """The King James text of e.g. "Genesis 2:16-17", or None if there is no such passage."""
+    url = BIBLE_API + quote(reference)
+    for attempt in range(3):
+        try:
+            data = _get_json(url, {"translation": "kjv"})
+            break
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code != 429:
+                return None
+            time.sleep(10 * (attempt + 1))
+        except Exception as e:
+            logger.warning("Could not fetch %s: %s", reference, e)
+            time.sleep(2)
+    else:
+        return None
+    text = " ".join((data.get("text") or "").split())
+    if not text:
+        return None
+    return _ref(f"{data.get('reference', reference)} (KJV)", url=f"{url}?translation=kjv", excerpt=text) | {"verse": True}
+
+
+def chapter_passages(book: dict, brief: dict) -> list:
+    """The verses one chapter is about. The model only names them; the text
+    the writer sees is fetched, so a quote can't be made up."""
+    from generation import _chat, _parse_json_loose
+
+    raw = _chat([{"role": "user", "content": (
+        f"Book premise: {book.get('prompt', '')[:800]}\n"
+        f"Chapter: {brief.get('title')} - {brief.get('summary', '')}\n"
+        f"Name up to {PASSAGES_PER_CHAPTER} Bible passages that tell the story or make the point of THIS chapter only, "
+        'at most 8 verses each. Respond ONLY with JSON: {"passages": ["Genesis 2:16-17"]}'
+    )}], max_tokens=300, temperature=0.2)
+    names = [n for n in _parse_json_loose(raw).get("passages", []) if isinstance(n, str)]
+    found = [p for p in map(fetch_passage, names[:PASSAGES_PER_CHAPTER]) if p]
+    if not found:
+        raise RuntimeError(f"Couldn't fetch any Bible verses for \"{brief.get('title')}\".")
+    return found
+
+
+def relevant(book: dict, found: list) -> list:
+    """Keyword search returns things that only share a word with the book
+    ("tax inversion"); keep what is actually about its subject."""
+    from generation import _chat, _parse_json_loose
+
+    listed = "\n".join(f"{i}. {r['title']}: {r['excerpt'][:200]}" for i, r in enumerate(found, 1))
+    try:
+        raw = _chat([{"role": "user", "content": (
+            f"A nonfiction book: {book.get('prompt', '')[:1000]}\n\nSearch results:\n{listed}\n\n"
+            "Which results are really about this book's subject, not merely sharing a word with it? "
+            'Respond ONLY with JSON: {"keep": [1, 2]}'
+        )}], max_tokens=300, temperature=0.0)
+        keep = {int(n) for n in _parse_json_loose(raw).get("keep", [])}
+    except Exception as e:
+        logger.warning("Could not check sources for relevance: %s", e)
+        return []
+    return [r for i, r in enumerate(found, 1) if i in keep]
+
+
 def collect_references(book: dict) -> list:
     """The book's reference list, citable entries first and numbered from 1."""
     lines = [s.strip() for s in (book.get("bible") or {}).get("sources") or [] if s.strip()]
+    bible_book = is_bible_book(book)
     if lines:
         found = [_from_author(s) for s in lines[:MAX_SOURCES]]
+    elif bible_book:
+        return []  # its sources are the verses, fetched chapter by chapter
     else:
         seen, found = set(), []
         for query in search_queries(book):
@@ -169,8 +242,9 @@ def collect_references(book: dict) -> list:
                 if key not in seen:
                     seen.add(key)
                     found.append(r)
+        found = relevant(book, found)
     citable = [r for r in found if r["excerpt"]][:MAX_SOURCES]
-    if not citable:
+    if not citable and not bible_book:
         raise RuntimeError(
             "No readable sources found. Add your own sources (with a line on what each says) and try again."
         )

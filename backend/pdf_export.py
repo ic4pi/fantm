@@ -1,5 +1,6 @@
 import io
 import logging
+import re
 import requests
 from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import A5
@@ -28,6 +29,13 @@ def _fetch_image_flowable(url: str, max_width_mm: float, max_height_mm: float):
         return None
 
 
+def chapter_heading(ch: dict) -> str:
+    """Titles from an author's outline often carry their own "Chapter 3:"."""
+    if re.match(r"(?i)\s*(chapter\s+\w+|introduction|conclusion|prologue|epilogue)\b", ch["title"]):
+        return ch["title"]
+    return f"Chapter {ch['index'] + 1}: {ch['title']}"
+
+
 def build_book_pdf(book: dict, chapters: list) -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A5, topMargin=18 * mm, bottomMargin=18 * mm, leftMargin=16 * mm, rightMargin=16 * mm)
@@ -51,7 +59,7 @@ def build_book_pdf(book: dict, chapters: list) -> bytes:
     elements.append(PageBreak())
 
     for ch in chapters:
-        elements.append(Paragraph(f"Chapter {ch['index'] + 1}: {ch['title']}", chapter_title_style))
+        elements.append(Paragraph(escape(chapter_heading(ch)), chapter_title_style))
         elements.append(Spacer(1, 4 * mm))
         ch_img = _fetch_image_flowable(ch.get("image_url"), 100, 70)
         if ch_img:

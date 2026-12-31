@@ -50,6 +50,7 @@ def test_a_pasted_link_is_read_and_an_unreadable_one_is_not_citable(monkeypatch)
 def test_without_sources_they_are_looked_up_and_only_readable_ones_are_numbered(monkeypatch):
     bare = {"title": "A Book", "authors": "Ann", "year": "1990", "url": "https://openlibrary.org/x", "excerpt": ""}
     monkeypatch.setattr(references, "search_queries", lambda book: ["lighthouses"])
+    monkeypatch.setattr(references, "relevant", lambda book, found: found)
     monkeypatch.setattr(references, "search_all", lambda q: [bare, dict(WIKI), dict(WIKI)])
     refs = references.collect_references({"bible": {}})
     assert [(r["title"], r["n"]) for r in refs] == [("Lighthouse", 1), ("A Book", None)]
@@ -57,6 +58,7 @@ def test_without_sources_they_are_looked_up_and_only_readable_ones_are_numbered(
 
 def test_nothing_citable_is_an_error(monkeypatch):
     monkeypatch.setattr(references, "search_queries", lambda book: ["x"])
+    monkeypatch.setattr(references, "relevant", lambda book, found: found)
     monkeypatch.setattr(references, "search_all", lambda q: [])
     with pytest.raises(RuntimeError, match="sources"):
         references.collect_references({"bible": {}})

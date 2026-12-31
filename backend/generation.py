@@ -77,12 +77,44 @@ def _resolve_style_provider(book: dict) -> tuple[str, str]:
     return entry["provider"], entry["model"]
 
 
-def _chat_for_chapter(book: dict, messages, max_tokens=2200, temperature=0.85) -> str:
+NONFICTION_MODEL = (os.environ.get("NONFICTION_MODEL") or "deepseek/deepseek-chat").strip()
+
+BIBLE_RULES = (
+    "Stick to the one subject named in this chapter's title. Where it is a story, tell it in order: what God did, "
+    "what the one cast as the villain did, then the verses that show it, quoted word for word from the sources "
+    "with book and chapter:verse, then your punchline. Quote no verse that isn't in the sources."
+)
+
+_LABELS = r"(?:story so far|running summary|story bible|chapter brief|sources)"
+
+
+def clean_chapter(text: str) -> str:
+    """Strip instruction labels the writer copied into the prose, and the
+    "In conclusion" habit."""
+    text = re.sub(rf"(?im)^[ \t]*[#*]*{_LABELS}[*]*[ \t]*:[*]*[ \t]*$", "", text)
+    text = re.sub(rf"(?i)[ \t]*[\[(][ \t]*{_LABELS}\b[^\])\n]*[\])]", "", text)
+    text = re.sub(
+        r"(?i)(^|[.!?\"\u201d]\s+)(?:in conclusion|in summary|to conclude|to sum up),\s*(\w)",
+        lambda m: m.group(1) + m.group(2).upper(), text, flags=re.M,
+    )
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _chat_for_chapter(book: dict, messages, max_tokens=2200, temperature=0.85, strict=False) -> str:
     """Routes the actual chapter-prose call to whichever provider/model the
     book's style is assigned to — this is what makes the NC multiplier real
     instead of decorative. Falls back to the free House model if the styled
     provider errors out, so a flaky third-party model doesn't hard-fail a
     whole book generation run."""
+    if book.get("book_type") == "nonfiction":
+        # The style keeps its voice (it is in the prompt); a stronger model does the writing.
+        try:
+            return chat_providers.chat_complete(
+                "openrouter", NONFICTION_MODEL, messages, max_tokens=max_tokens, temperature=0.7)
+        except Exception as e:
+            if strict:
+                raise
+            logger.warning("Nonfiction model '%s' failed (%s) — using the style's own.", NONFICTION_MODEL, e)
     provider, model = _resolve_style_provider(book)
     if provider == "groq":
         return _chat(messages, max_tokens=max_tokens, temperature=temperature)
@@ -195,7 +227,8 @@ def generate_outline(book: dict, reference_tables: list = None) -> dict:
             " This is NONFICTION: plan chapters around what the sources support, use an empty characters list "
             "unless real people are central, and make plot_threads the questions the book examines."
         )
-        bible_block += f"\nSources the book is built on:\n{references.render_sources(refs)}\n"
+        if refs:
+            bible_block += f"\nSources the book is built on:\n{references.render_sources(refs)}\n"
     user = f"""Create a book outline for a {book['book_type']} with genre "{book['genre']}" and tone "{book['tone']}".
 User's prompt/premise: {book['prompt']}
 {title_block}{bible_block}{characters_block}{world_rules_block}{tables_block}{reveals_block}
@@ -304,6 +337,7 @@ def _render_reveals(book: dict, chapter: int) -> str:
 
 def generate_chapter_content(
     book: dict, chapter_brief: dict, chapter_index: int, total: int, reference_tables: list = None,
+    strict: bool = False,
 ) -> str:
     characters_desc = "\n".join(f"- {c.get('name')} ({c.get('role', '')}): {c.get('description', '')}" for c in book.get("characters", []))
     threads_desc = "\n".join(f"- {t}" for t in book.get("plot_threads", []))
@@ -331,6 +365,8 @@ def generate_chapter_content(
             + (f"{style_instruction} " if style_instruction else "")
             + "Write clear, engaging prose that builds on earlier chapters without repeating them. "
             + NONFICTION_RULES
+            + " Keep the order and the facts tidy; put the attitude in the wording."
+            + (f" {BIBLE_RULES}" if references.is_bible_book(book) else "")
             + " Do not include the chapter title or number in the body, output only the prose content."
         )
         refs = (book.get("bible") or {}).get("references") or []
@@ -342,6 +378,14 @@ def generate_chapter_content(
             f"This is chapter {chapter} of {total}. Leave the central conflict unresolved — "
             "end this chapter with the story still moving forward."
         )
+    story_so_far = f"Story so far (running summary): {book.get('running_summary') or 'This is the first chapter.'}"
+    if book["book_type"] == "nonfiction":
+        # A summary of earlier chapters invites retelling them; titles are enough to avoid it.
+        earlier = "; ".join(c.get("title", "") for c in (book.get("outline") or [])[:chapter_index])
+        story_so_far = f"Earlier chapters, already covered — do not retell them: {earlier or 'none'}"
+        characters_desc = threads_desc = ""
+        if chapter != total:
+            position = "Do not end with a summary or conclusion paragraph."
     user = f"""Book premise: {book.get('premise', '')}
 
 Story bible (the author's fixed choices — follow them):
@@ -359,14 +403,15 @@ Special world rules / satire elements (override normal-world logic where they ap
 Reference tables the author is tracking (canon — never contradict a logged date, opponent, score, result or fact):
 {tables_desc or 'N/A'}
 
-{reveals_desc + chr(10) + chr(10) if reveals_desc else ''}Story so far (running summary): {book.get('running_summary') or 'This is the first chapter.'}
+{reveals_desc + chr(10) + chr(10) if reveals_desc else ''}{story_so_far}
 
 {position}
 
 {sources_block}This chapter's brief — "{chapter_brief.get('title')}": {chapter_brief.get('summary')}
 
 Write the full chapter now (aim for 700-1200 words)."""
-    return _chat_for_chapter(book, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.85)
+    extra = {"strict": True} if strict else {}
+    return _chat_for_chapter(book, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.85, **extra)
 
 
 def _summary_word_budget(total_chapters: int) -> int:
@@ -416,6 +461,43 @@ def build_cover_url(book_id: str, title: str, premise: str) -> str:
 
 def build_chapter_illustration_url(book_id: str, idx: int, chapter_title: str, summary: str) -> str:
     return build_illustration_url(f"{chapter_title}: {summary[:200]}", _base_seed(book_id) + idx + 1, width=1024, height=576)
+
+
+def _number_passages(refs: list, passages: list):
+    """Give this chapter's verses their place in the book's reference list.
+    Returns (what this chapter may use, the whole list)."""
+    refs = list(refs)
+    by_title = {r["title"]: r for r in refs}
+    mine = [r for r in refs if not r.get("verse")]
+    for p in passages:
+        if p["title"] not in by_title:
+            p = p | {"n": max((r["n"] or 0 for r in refs), default=0) + 1}
+            refs.append(p)
+            by_title[p["title"]] = p
+        mine.append(by_title[p["title"]])
+    return mine, refs
+
+
+async def preview_chapter(book_id: str, index: int) -> str:
+    """Write one chapter of an existing book and return it. Saves nothing and
+    charges nothing; fails loudly rather than falling back to another model."""
+    pool = await get_pool()
+    book = dict(await pool.fetchrow("select * from books where id = $1", book_id))
+    brief = book["outline"][index]
+    bible = dict(book.get("bible") or {})
+    bible.pop("references", None)
+    book["bible"] = bible
+    refs = await asyncio.to_thread(references.collect_references, book)
+    if references.is_bible_book(book):
+        passages = await asyncio.to_thread(references.chapter_passages, book, brief)
+        refs, _ = _number_passages(refs, passages)
+    book["bible"] = bible | {"references": refs}
+    content = await asyncio.to_thread(
+        generate_chapter_content, book, brief, index, len(book["outline"]), None, True)
+    content = references.strip_bad_citations(clean_chapter(content), refs)
+    used = "\n".join(f"[{r['n']}] {r['title']}" for r in refs)
+    return (f"=== {brief.get('title')} (model: {NONFICTION_MODEL}, {len(content.split())} words) ===\n\n"
+            f"{content}\n\n=== Sources it was given ===\n{used}")
 
 
 async def run_generation(book_id: str):
@@ -499,11 +581,20 @@ async def run_generation(book_id: str):
                 book_doc["bible"] = fresh["bible"]
             reference_tables = [dict(t) for t in await pool.fetch("select name, columns, rows from book_tables where book_id=$1 order by created_at", book_id)]
 
+            chapter_book, chapter_refs = book_doc, refs
+            if book_doc["book_type"] == "nonfiction" and references.is_bible_book(book_doc):
+                passages = await asyncio.to_thread(references.chapter_passages, book_doc, brief)
+                chapter_refs, refs = _number_passages(refs, passages)
+                await pool.execute("update books set bible=$2 where id=$1", book_id,
+                                   (book_doc.get("bible") or {}) | {"references": refs})
+                chapter_book = book_doc | {"bible": (book_doc.get("bible") or {}) | {"references": chapter_refs}}
+
             content = await asyncio.to_thread(
-                generate_chapter_content, book_doc, brief, idx, len(chapters_brief), reference_tables
+                generate_chapter_content, chapter_book, brief, idx, len(chapters_brief), reference_tables
             )
-            if refs:
-                content = references.strip_bad_citations(content, refs)
+            content = clean_chapter(content)
+            if book_doc["book_type"] == "nonfiction":
+                content = references.strip_bad_citations(content, chapter_refs)
             word_count = len(content.split())
             burn = round(word_count * multiplier)
             await pool.execute(

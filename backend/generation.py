@@ -106,6 +106,17 @@ def clean_chapter(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_TIC = re.compile(
+    r"(?i)(?:\b(?:isn|wasn|aren|weren)[\u2019']t|\bnot)\b[^.!?;\n\u2014]{0,60}[.;\u2014]\s*"
+    r"(?:it|this|that|he|she|they)(?:[\u2019'](?:s|re)| is| was| are| were)\b"
+)
+
+
+def count_tic(text: str) -> int:
+    """How often the "it isn't X, it's Y" construction appears."""
+    return len(_TIC.findall(text))
+
+
 def _chat_for_chapter(book: dict, messages, max_tokens=2200, temperature=0.85, strict=False) -> str:
     """Routes the actual chapter-prose call to whichever provider/model the
     book's style is assigned to — this is what makes the NC multiplier real
@@ -373,6 +384,7 @@ def generate_chapter_content(
             + NONFICTION_RULES
             + " Keep the order and the facts tidy; put the attitude in the wording."
             + " Write at least 700 words. Never announce what is coming (no \"here's the fun part\") and never recap."
+            + " Use the \"it isn't X, it's Y\" construction at most once; state things directly."
             + (f" {BIBLE_RULES}" if references.is_bible_book(book) else "")
             + " Do not include the chapter title or number in the body, output only the prose content."
         )
@@ -428,6 +440,15 @@ Write the full chapter now (aim for 700-1200 words)."""
                 "into the same story and sources. No new topics, no padding, no recap. Output only the chapter.")},
         ], max_tokens=2200, temperature=0.85, **extra)
         text = max(text, longer, key=lambda t: len(t.split()))
+    if book["book_type"] == "nonfiction" and count_tic(text) > 1:
+        again = _chat_for_chapter(book, messages + [
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": (
+                "You used the \"it isn't X, it's Y\" construction over and over. Rewrite the chapter using it at most "
+                "once; say things directly instead. Keep the length, quotes and citations. Output only the chapter.")},
+        ], max_tokens=2200, temperature=0.85, **extra)
+        if count_tic(again) < count_tic(text) and len(again.split()) >= 0.8 * len(text.split()):
+            text = again
     return text
 
 

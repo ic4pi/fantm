@@ -149,3 +149,21 @@ def test_a_short_nonfiction_chapter_is_expanded(monkeypatch):
     monkeypatch.setattr(generation, "_chat_for_chapter", lambda *a, **k: next(replies))
     out = generation.generate_chapter_content(dict(BIBLE_BOOK, bible={"references": [VERSE]}), {"title": "t", "summary": "s"}, 1, 5)
     assert len(out.split()) == 800
+
+
+def test_an_overused_not_x_but_y_line_gets_one_rewrite(monkeypatch):
+    tic = "This isn\u2019t shame\u2014it\u2019s birth. Eve wasn\u2019t deceived\u2014she was first. "
+    assert generation.count_tic(tic) == 2
+    assert generation.count_tic("It isn't a cover-up; it's a tool. The snake was not lying.") == 1
+    replies = iter([tic + "word " * 800, "word " * 800])
+    monkeypatch.setattr(generation, "_chat_for_chapter", lambda *a, **k: next(replies))
+    out = generation.generate_chapter_content(dict(BIBLE_BOOK, bible={"references": [VERSE]}), {"title": "t", "summary": "s"}, 1, 5)
+    assert generation.count_tic(out) == 0
+
+
+def test_verse_picking_asks_for_ages_at_death(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(generation, "_chat", lambda messages, **k: seen.update(p=messages[0]["content"]) or '{"passages": ["Genesis 5:5"]}')
+    monkeypatch.setattr(references, "_get_json", lambda url, params: {"reference": "Genesis 5:5", "text": "nine hundred and thirty years: and he died."})
+    references.chapter_passages(BIBLE_BOOK, {"title": "The Garden", "summary": "s"})
+    assert "age at death" in seen["p"]

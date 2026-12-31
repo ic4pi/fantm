@@ -222,6 +222,7 @@ def chapter_passages(book: dict, brief: dict) -> list:
         f"Chapter: {brief.get('title')} - {brief.get('summary', '')}\n"
         f"Name up to {PASSAGES_PER_CHAPTER} Bible passages that tell the story or make the point of THIS chapter only, "
         "at most 8 verses each. Include the verses showing what actually happened afterwards. "
+        "If the chapter turns on death or a warning of death, include the verse giving that person's age at death. "
         'Respond ONLY with JSON: {"passages": ["Genesis 2:16-17"]}'
     )}], max_tokens=300, temperature=0.2)
     names = [n for n in _parse_json_loose(raw).get("passages", []) if isinstance(n, str)]

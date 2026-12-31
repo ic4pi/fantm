@@ -159,12 +159,35 @@ def _from_author(line: str) -> dict:
 
 BIBLE_API = "https://bible-api.com/"
 PASSAGES_PER_CHAPTER = 6
+VERSE_CHARS = 6000
+MAX_SPAN_VERSES = 40
 
 
 def is_bible_book(book: dict) -> bool:
     bible = book.get("bible") or {}
     about = f"{bible.get('subject', '')} {bible.get('title', '')} {book.get('prompt', '')}"
     return bool(re.search(r"(?i)\b(bible|biblical|scriptures?|gospels?|genesis|(old|new) testament)\b", about))
+
+
+def merge_ranges(names: list) -> list:
+    """One continuous run per Bible chapter, so the verse between two picks
+    (the one where their eyes open) isn't left out. Picks too far apart, or
+    not shaped like "Book 3:1-5", stay as they are."""
+    out, spans = [], {}
+    for name in names:
+        m = re.fullmatch(r"\s*(.+?)\s+(\d+):(\d+)(?:\s*-\s*(\d+))?\s*", name)
+        if not m:
+            out.append(name)
+            continue
+        book, chapter, first, last = m.group(1), m.group(2), int(m.group(3)), int(m.group(4) or m.group(3))
+        span = spans.get((book, chapter))
+        if span and max(last, out[span[0]][3]) - min(first, out[span[0]][2]) < MAX_SPAN_VERSES:
+            held = out[span[0]]
+            out[span[0]] = (book, chapter, min(first, held[2]), max(last, held[3]))
+        else:
+            spans[(book, chapter)] = [len(out)]
+            out.append((book, chapter, first, last))
+    return [x if isinstance(x, str) else f"{x[0]} {x[1]}:{x[2]}" + (f"-{x[3]}" if x[3] > x[2] else "") for x in out]
 
 
 def fetch_passage(reference: str):
@@ -186,7 +209,7 @@ def fetch_passage(reference: str):
     text = " ".join((data.get("text") or "").split())
     if not text:
         return None
-    return _ref(f"{data.get('reference', reference)} (KJV)", url=f"{url}?translation=kjv", excerpt=text) | {"verse": True}
+    return _ref(f"{data.get('reference', reference)} (KJV)", url=f"{url}?translation=kjv") | {"excerpt": text[:VERSE_CHARS], "verse": True}
 
 
 def chapter_passages(book: dict, brief: dict) -> list:
@@ -198,10 +221,11 @@ def chapter_passages(book: dict, brief: dict) -> list:
         f"Book premise: {book.get('prompt', '')[:800]}\n"
         f"Chapter: {brief.get('title')} - {brief.get('summary', '')}\n"
         f"Name up to {PASSAGES_PER_CHAPTER} Bible passages that tell the story or make the point of THIS chapter only, "
-        'at most 8 verses each. Respond ONLY with JSON: {"passages": ["Genesis 2:16-17"]}'
+        "at most 8 verses each. Include the verses showing what actually happened afterwards. "
+        'Respond ONLY with JSON: {"passages": ["Genesis 2:16-17"]}'
     )}], max_tokens=300, temperature=0.2)
     names = [n for n in _parse_json_loose(raw).get("passages", []) if isinstance(n, str)]
-    found = [p for p in map(fetch_passage, names[:PASSAGES_PER_CHAPTER]) if p]
+    found = [p for p in map(fetch_passage, merge_ranges(names[:PASSAGES_PER_CHAPTER])) if p]
     if not found:
         raise RuntimeError(f"Couldn't fetch any Bible verses for \"{brief.get('title')}\".")
     return found
@@ -265,3 +289,47 @@ def strip_bad_citations(text: str, refs: list) -> str:
         return f"{m.group(1)}[{', '.join(kept)}]" if kept else ""
 
     return re.sub(r"([ \t]*)\[(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\]", fix, text)
+
+
+def _words(text: str) -> str:
+    return " " + " ".join(re.findall(r"[a-z0-9]+", text.lower().replace("\u2019", "'").replace("'", ""))) + " "
+
+
+def _quoted_in(quote_text: str, source: str) -> bool:
+    haystack = _words(source)
+    return all(_words(part) in haystack for part in re.split(r"\.\.\.|\u2026", quote_text) if part.strip(" ,.;:-\u2014"))
+
+
+_CITED_QUOTE = re.compile(r'["\u201c]([^"\u201c\u201d\n]+)["\u201d](\*?[ \t]*[.,]?[ \t]*)\[(\d+)\]')
+_SENTENCE_END = re.compile(r'[.!?]["\u201d*)\]]*(?=\s|$)')
+
+
+def check_quotes(text: str, refs: list) -> str:
+    """Every quote carrying a citation must be in that source. If it is in a
+    different one the number is corrected; if it is in none, the sentence goes."""
+    sources = {r["n"]: r["excerpt"] for r in refs if r.get("n")}
+    paragraphs = []
+    for para in text.split("\n\n"):
+        pos = 0
+        while True:
+            m = _CITED_QUOTE.search(para, pos)
+            if not m:
+                break
+            quoted, n = m.group(1), int(m.group(3))
+            if _quoted_in(quoted, sources.get(n, "")):
+                pos = m.end()
+                continue
+            right = next((k for k, v in sources.items() if _quoted_in(quoted, v)), None)
+            if right:
+                para = para[:m.start(3)] + str(right) + para[m.end(3):]
+                pos = m.start() + 1
+                continue
+            before = [e.end() for e in _SENTENCE_END.finditer(para, 0, m.start())]
+            after = _SENTENCE_END.search(para, m.end())
+            start, end = (before[-1] if before else 0), (after.end() if after else len(para))
+            logger.warning("Removed a sentence with a quote found in no source: %r", quoted)
+            para = (para[:start].rstrip() + " " + para[end:].lstrip()).strip()
+            pos = start
+        if para.strip():
+            paragraphs.append(para)
+    return "\n\n".join(paragraphs)

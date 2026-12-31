@@ -79,6 +79,8 @@ def _resolve_style_provider(book: dict) -> tuple[str, str]:
 
 NONFICTION_MODEL = (os.environ.get("NONFICTION_MODEL") or "deepseek/deepseek-chat").strip()
 
+MIN_NONFICTION_WORDS = 700
+
 BIBLE_RULES = (
     "Stick to the one subject named in this chapter's title. Where it is a story, tell it in order: what God did, "
     "what the one cast as the villain did, then the verses that show it, quoted word for word from the sources "
@@ -96,6 +98,10 @@ def clean_chapter(text: str) -> str:
     text = re.sub(
         r"(?i)(^|[.!?\"\u201d]\s+)(?:in conclusion|in summary|to conclude|to sum up),\s*(\w)",
         lambda m: m.group(1) + m.group(2).upper(), text, flags=re.M,
+    )
+    text = re.sub(
+        r"(?im)^[ \t]*(?:(?:but|now|and)[, ]+)?(?:here[\u2019']s (?:the fun part|where [^.\n]*spicy)|let[\u2019']s recap)[^.:\n]*[.:]?[ \t]*$",
+        "", text,
     )
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -366,6 +372,7 @@ def generate_chapter_content(
             + "Write clear, engaging prose that builds on earlier chapters without repeating them. "
             + NONFICTION_RULES
             + " Keep the order and the facts tidy; put the attitude in the wording."
+            + " Write at least 700 words. Never announce what is coming (no \"here's the fun part\") and never recap."
             + (f" {BIBLE_RULES}" if references.is_bible_book(book) else "")
             + " Do not include the chapter title or number in the body, output only the prose content."
         )
@@ -411,7 +418,17 @@ Reference tables the author is tracking (canon — never contradict a logged dat
 
 Write the full chapter now (aim for 700-1200 words)."""
     extra = {"strict": True} if strict else {}
-    return _chat_for_chapter(book, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.85, **extra)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    text = _chat_for_chapter(book, messages, max_tokens=2200, temperature=0.85, **extra)
+    if book["book_type"] == "nonfiction" and len(text.split()) < MIN_NONFICTION_WORDS:
+        longer = _chat_for_chapter(book, messages + [
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": (
+                f"That is under {MIN_NONFICTION_WORDS} words. Rewrite the whole chapter at 800-1000 words, going deeper "
+                "into the same story and sources. No new topics, no padding, no recap. Output only the chapter.")},
+        ], max_tokens=2200, temperature=0.85, **extra)
+        text = max(text, longer, key=lambda t: len(t.split()))
+    return text
 
 
 def _summary_word_budget(total_chapters: int) -> int:
@@ -495,6 +512,8 @@ async def preview_chapter(book_id: str, index: int) -> str:
     content = await asyncio.to_thread(
         generate_chapter_content, book, brief, index, len(book["outline"]), None, True)
     content = references.strip_bad_citations(clean_chapter(content), refs)
+    if references.is_bible_book(book):
+        content = references.check_quotes(content, refs)
     used = "\n".join(f"[{r['n']}] {r['title']}" for r in refs)
     return (f"=== {brief.get('title')} (model: {NONFICTION_MODEL}, {len(content.split())} words) ===\n\n"
             f"{content}\n\n=== Sources it was given ===\n{used}")
@@ -595,6 +614,8 @@ async def run_generation(book_id: str):
             content = clean_chapter(content)
             if book_doc["book_type"] == "nonfiction":
                 content = references.strip_bad_citations(content, chapter_refs)
+                if references.is_bible_book(book_doc):
+                    content = references.check_quotes(content, chapter_refs)
             word_count = len(content.split())
             burn = round(word_count * multiplier)
             await pool.execute(

@@ -117,3 +117,35 @@ def test_a_preview_writes_nothing(client, db, monkeypatch):
     out = db.call(generation.preview_chapter, book_id, 1)
     assert "It lied." in out and "Genesis 2:17" in out and "Chapter 1: The Garden" in out
     assert db.call(_get_book, book_id) == before
+
+
+def test_passages_from_one_chapter_are_fetched_without_gaps():
+    got = references.merge_ranges(["Genesis 2:16-17", "Genesis 3:1-5", "Genesis 3:13", "Genesis 3:22-24",
+                                   "Genesis 2:25", "Genesis 5:5", "1 Kings 3:5", "Psalms 119:1", "Psalms 119:150"])
+    assert got == ["Genesis 2:16-25", "Genesis 3:1-24", "Genesis 5:5", "1 Kings 3:5", "Psalms 119:1", "Psalms 119:150"]
+
+
+def test_a_long_passage_is_not_cut_off(monkeypatch):
+    monkeypatch.setattr(references, "_get_json", lambda url, params: {"reference": "Genesis 3:1-24", "text": "x " * 1700})
+    assert len(references.fetch_passage("Genesis 3:1-24")["excerpt"]) > 3000
+
+
+def test_quotes_are_checked_against_the_cited_verse():
+    refs = [{"n": 1, "excerpt": "Ye shall not surely die:"},
+            {"n": 2, "excerpt": "And the eyes of them both were opened, and they knew that they were naked."}]
+    assert references.check_quotes('He said *"Ye shall not surely die"* [1].', refs) == 'He said *"Ye shall not surely die"* [1].'
+    assert references.check_quotes('Then "the eyes of them both were opened" [1].', refs) == 'Then "the eyes of them both were opened" [2].'
+    assert references.check_quotes(
+        'They ate. God said, "I was only joking about it" [1]. They left.', refs) == "They ate. They left."
+
+
+def test_filler_lines_are_removed():
+    text = "He lied.\n\nNow, here\u2019s the fun part.\n\nBut here\u2019s where the inversion gets spicy.\n\nThe snake was right."
+    assert generation.clean_chapter(text) == "He lied.\n\nThe snake was right."
+
+
+def test_a_short_nonfiction_chapter_is_expanded(monkeypatch):
+    replies = iter(["too short", "word " * 800])
+    monkeypatch.setattr(generation, "_chat_for_chapter", lambda *a, **k: next(replies))
+    out = generation.generate_chapter_content(dict(BIBLE_BOOK, bible={"references": [VERSE]}), {"title": "t", "summary": "s"}, 1, 5)
+    assert len(out.split()) == 800

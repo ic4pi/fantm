@@ -16,6 +16,8 @@ from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
+import chat_providers
+
 logger = logging.getLogger(__name__)
 
 MAX_SOURCES = 20
@@ -135,10 +137,12 @@ def search_queries(book: dict) -> list:
         raw = _chat([{"role": "user", "content": (
             "Give 3 short encyclopedia search queries (2-5 words each) for researching this nonfiction book. "
             f'Respond ONLY with JSON: {{"queries": ["..."]}}\n\n{about}'
-        )}], max_tokens=200, temperature=0.2)
+        )}], max_tokens=200, temperature=0.2, book=book)
         queries = [q.strip() for q in _parse_json_loose(raw).get("queries", []) if isinstance(q, str) and q.strip()]
         if queries:
             return queries[:3]
+    except chat_providers.ModelUnavailable:
+        raise
     except Exception as e:
         logger.warning("Could not build search queries: %s", e)
     return [bible.get("subject") or bible.get("title") or " ".join(book.get("prompt", "").split()[:8])]
@@ -224,11 +228,11 @@ def chapter_passages(book: dict, brief: dict) -> list:
         "at most 8 verses each. Include the verses showing what actually happened afterwards. "
         "If the chapter turns on death or a warning of death, include the verse giving that person's age at death. "
         'Respond ONLY with JSON: {"passages": ["Genesis 2:16-17"]}'
-    )}], max_tokens=300, temperature=0.2)
+    )}], max_tokens=300, temperature=0.2, book=book)
     names = [n for n in _parse_json_loose(raw).get("passages", []) if isinstance(n, str)]
     found = [p for p in map(fetch_passage, merge_ranges(names[:PASSAGES_PER_CHAPTER])) if p]
     if not found:
-        raise RuntimeError(f"Couldn't fetch any Bible verses for \"{brief.get('title')}\".")
+        raise chat_providers.ModelUnavailable(f"Couldn't fetch any Bible verses for \"{brief.get('title')}\".")
     return found
 
 
@@ -243,8 +247,10 @@ def relevant(book: dict, found: list) -> list:
             f"A nonfiction book: {book.get('prompt', '')[:1000]}\n\nSearch results:\n{listed}\n\n"
             "Which results are really about this book's subject, not merely sharing a word with it? "
             'Respond ONLY with JSON: {"keep": [1, 2]}'
-        )}], max_tokens=300, temperature=0.0)
+        )}], max_tokens=300, temperature=0.0, book=book)
         keep = {int(n) for n in _parse_json_loose(raw).get("keep", [])}
+    except chat_providers.ModelUnavailable:
+        raise
     except Exception as e:
         logger.warning("Could not check sources for relevance: %s", e)
         return []

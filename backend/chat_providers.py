@@ -16,6 +16,11 @@ actually used, not on process start.
 import os
 import httpx
 
+class ModelUnavailable(RuntimeError):
+    """A model couldn't be reached or gave nothing usable. A book that hits
+    this pauses and tries again later."""
+
+
 OPENAI_COMPATIBLE_BASE_URLS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "venice": "https://api.venice.ai/api/v1/chat/completions",
@@ -110,8 +115,15 @@ def chat_complete(provider: str, model: str, messages: list, max_tokens: int = 2
     """Dispatch a chat completion to the given provider. `provider` is one of
     'openrouter', 'venice', 'anthropic' — NOT 'groq' (that stays on the
     existing groq SDK client in generation.py)."""
-    if provider == "anthropic":
-        return _anthropic_chat(model, messages, max_tokens, temperature)
-    if provider in OPENAI_COMPATIBLE_BASE_URLS:
-        return _openai_compatible_chat(provider, model, messages, max_tokens, temperature)
-    raise ValueError(f"Unknown provider '{provider}' — expected one of: anthropic, {', '.join(OPENAI_COMPATIBLE_BASE_URLS)}")
+    if provider != "anthropic" and provider not in OPENAI_COMPATIBLE_BASE_URLS:
+        raise ValueError(f"Unknown provider '{provider}' — expected one of: anthropic, {', '.join(OPENAI_COMPATIBLE_BASE_URLS)}")
+    try:
+        if provider == "anthropic":
+            text = _anthropic_chat(model, messages, max_tokens, temperature)
+        else:
+            text = _openai_compatible_chat(provider, model, messages, max_tokens, temperature)
+    except Exception as e:
+        raise ModelUnavailable(f"{provider}/{model}: {e}") from e
+    if not text.strip():
+        raise ModelUnavailable(f"{provider}/{model} returned nothing")
+    return text

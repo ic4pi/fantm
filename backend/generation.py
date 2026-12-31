@@ -33,11 +33,19 @@ NONFICTION_RULES = (
 )
 
 
-def _chat(messages, max_tokens=2000, temperature=0.85):
-    """House-model chat — always Groq, regardless of the book's chosen
+def _is_paid(book) -> bool:
+    return bool(book) and book.get("style", "house") != "house"
+
+
+def _chat(messages, max_tokens=2000, temperature=0.85, book=None):
+    """A paid book's bookkeeping never touches the free model. Otherwise: House-model chat — always Groq, regardless of the book's chosen
     style. Used for outline generation and continuity-state tracking,
     which are internal bookkeeping calls, not the voice being paid for.
     Runs on OpenRouter when no GROQ_API_KEY is set."""
+    if _is_paid(book):
+        return chat_providers.chat_complete(
+            "openrouter", NONFICTION_MODEL, messages, max_tokens=max_tokens, temperature=temperature
+        )
     if client is None:
         return chat_providers.chat_complete(
             "openrouter", HOUSE_OPENROUTER_MODEL, messages, max_tokens=max_tokens, temperature=temperature
@@ -58,7 +66,7 @@ def _chat(messages, max_tokens=2000, temperature=0.85):
                     "openrouter", HOUSE_OPENROUTER_MODEL, messages, max_tokens=max_tokens, temperature=temperature
                 )
             if attempt == 2:
-                raise
+                raise chat_providers.ModelUnavailable(f"House model: {e}") from e
             logger.warning("Groq call failed (attempt %s): %s", attempt + 1, e)
     return ""
 
@@ -118,29 +126,22 @@ def count_tic(text: str) -> int:
 
 
 def _chat_for_chapter(book: dict, messages, max_tokens=2200, temperature=0.85, strict=False) -> str:
-    """Routes the actual chapter-prose call to whichever provider/model the
-    book's style is assigned to — this is what makes the NC multiplier real
-    instead of decorative. Falls back to the free House model if the styled
-    provider errors out, so a flaky third-party model doesn't hard-fail a
-    whole book generation run."""
+    """Writes the chapter prose with the model the book is paying for. A paid
+    book never drops to another writer: if its model is down it raises, and
+    the book pauses until it is back."""
     if book.get("book_type") == "nonfiction":
         # The style keeps its voice (it is in the prompt); a stronger model does the writing.
         try:
             return chat_providers.chat_complete(
                 "openrouter", NONFICTION_MODEL, messages, max_tokens=max_tokens, temperature=0.7)
-        except Exception as e:
-            if strict:
+        except chat_providers.ModelUnavailable:
+            if strict or _is_paid(book):
                 raise
-            logger.warning("Nonfiction model '%s' failed (%s) — using the style's own.", NONFICTION_MODEL, e)
+            logger.warning("Nonfiction model unavailable — using the House model for this free book.")
     provider, model = _resolve_style_provider(book)
     if provider == "groq":
         return _chat(messages, max_tokens=max_tokens, temperature=temperature)
-    try:
-        return chat_providers.chat_complete(provider, model, messages, max_tokens=max_tokens, temperature=temperature)
-    except Exception as e:
-        logger.warning("Styled provider '%s/%s' failed (%s) — falling back to House for this chapter.", provider, model, e)
-        return _chat(messages, max_tokens=max_tokens, temperature=temperature)
-
+    return chat_providers.chat_complete(provider, model, messages, max_tokens=max_tokens, temperature=temperature)
 
 
 def _parse_json_loose(text: str) -> dict:
@@ -155,7 +156,13 @@ def _parse_json_loose(text: str) -> dict:
     end = text.rfind("}")
     if start != -1 and end != -1:
         text = text[start:end + 1]
-    return json.loads(repair_json(text))
+    try:
+        out = json.loads(repair_json(text))
+    except json.JSONDecodeError:
+        out = None
+    if not isinstance(out, dict):
+        raise chat_providers.ModelUnavailable("The model's reply couldn't be read.")
+    return out
 
 
 POV_LABELS = {
@@ -268,7 +275,7 @@ Return JSON with this exact shape:
     if "Author-provided chapter outline" in book.get("prompt", "")
     else f"Generate exactly {n_chapters} chapters that form a complete, coherent {label} arc with a beginning, middle and satisfying ending."
 }"""
-    raw = _chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=3000, temperature=0.9)
+    raw = _chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=3000, temperature=0.9, book=book)
     return _parse_json_loose(raw)
 
 
@@ -474,7 +481,7 @@ Update and return JSON with this exact shape:
   "characters": [{{"name": "...", "role": "...", "description": "..."}}],
   "plot_threads": ["updated list of open plot threads"]
 }}"""
-    raw = _chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=max(1200, budget * 3), temperature=0.4)
+    raw = _chat([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=max(1200, budget * 3), temperature=0.4, book=book)
     return _parse_json_loose(raw)
 
 
@@ -538,6 +545,12 @@ async def preview_chapter(book_id: str, index: int) -> str:
     used = "\n".join(f"[{r['n']}] {r['title']}" for r in refs)
     return (f"=== {brief.get('title')} (model: {NONFICTION_MODEL}, {len(content.split())} words) ===\n\n"
             f"{content}\n\n=== Sources it was given ===\n{used}")
+
+
+PAUSED_MESSAGE = (
+    "We're experiencing issues with our writers. Your progress is saved and we'll try again in about "
+    "10 minutes. You can leave this page; it restarts when you come back."
+)
 
 
 async def run_generation(book_id: str):
@@ -656,6 +669,12 @@ async def run_generation(book_id: str):
             )
 
         await pool.execute("update books set status='completed', updated_at=$2 where id=$1", book_id, datetime.now(timezone.utc))
+    except chat_providers.ModelUnavailable:
+        # Not the author's fault and likely temporary: keep the hold and the
+        # saved chapters, and try again the next time the book is opened.
+        logger.exception("Writer unavailable; pausing book %s", book_id)
+        await pool.execute("update books set status='paused', error=$2, updated_at=$3 where id=$1",
+                           book_id, PAUSED_MESSAGE, datetime.now(timezone.utc))
     except Exception as e:
         logger.exception("Generation failed for book %s", book_id)
         await pool.execute("update books set status='failed', error=$2, updated_at=$3 where id=$1", book_id, str(e), datetime.now(timezone.utc))

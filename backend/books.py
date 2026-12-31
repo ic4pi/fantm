@@ -43,17 +43,20 @@ async def start_generation(book_id: str):
 async def _resume_if_stalled(book: dict):
     """Restart a book whose writer died. Bumping updated_at in the same query
     is the claim, so repeated polls start it only once."""
-    if book["status"] not in ("pending", "generating") or book["settled"]:
+    if book["status"] not in ("pending", "generating", "paused") or book["settled"]:
         return
     pool = await get_pool()
     claimed = await pool.execute(
-        "update books set updated_at=now() where id=$1 and settled=false "
+        "update books set updated_at=now(), error=null, status = case when status <> 'paused' then status "
+        "when jsonb_array_length(outline) > 0 then 'generating' else 'pending' end "
+        "where id=$1 and settled=false "
         "and updated_at < now() - make_interval(mins => $2)",
         book["id"], STALLED_AFTER_MINUTES,
     )
     if claimed == "UPDATE 1":
         logger.warning("Resuming stalled book %s", book["id"])
         await start_generation(str(book["id"]))
+        book.update(await pool.fetchrow("select status, error from books where id=$1", book["id"]))
 
 
 class CharacterSeedIn(BaseModel):

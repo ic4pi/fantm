@@ -9,6 +9,7 @@ const STATUS_LABEL = {
   generating: "writing",
   completed: "complete",
   failed: "failed",
+  paused: "paused",
 };
 
 export function BookCard({ book, onDeleted }) {

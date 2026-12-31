@@ -50,7 +50,7 @@ export default function BookGeneration() {
         <div className="flex items-end justify-between font-mono mb-2">
           <span className="text-4xl sm:text-5xl text-primary crt-glow" data-testid="generation-percent">{percent}%</span>
           <span className="text-xs text-muted-foreground tracking-wide">
-            {book.status === "failed" ? "stopped" : book.status === "completed" ? "finished" : total ? `chapter ${Math.min(doneChapters + 1, total)} of ${total}` : "planning the outline"}
+            {book.status === "failed" ? "stopped" : book.status === "paused" ? "paused" : book.status === "completed" ? "finished" : total ? `chapter ${Math.min(doneChapters + 1, total)} of ${total}` : "planning the outline"}
           </span>
         </div>
         <div className="h-3 border border-primary/40 bg-card" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
@@ -89,6 +89,10 @@ export default function BookGeneration() {
             </p>
           );
         })}
+
+        {book.status === "paused" && (
+          <p className="text-accent mt-4" data-testid="generation-paused">{book.error}</p>
+        )}
 
         {book.status === "failed" && (
           <p className="text-destructive mt-4" data-testid="generation-error">
